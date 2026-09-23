@@ -11,7 +11,7 @@ import re
 import numpy as np
 
 # Command line arguments:
-# ${image} ${spatial_metadata} ${outPath} ${relevant_markers} ${adjust_coords} ${compress} ${radius} ${filled} ${num_points} ${preFilter_masks} ${target_size}
+# ${image} ${spatial_metadata} ${outPath} ${relevant_markers} ${adjust_coords} ${compress} ${radius} ${filled} ${num_points} ${preFilter_masks} ${target_size} [${resolution_um_per_px}]
 image_source    = sys.argv[1]
 metadata        = sys.argv[2]
 out_path        = sys.argv[3]
@@ -23,6 +23,10 @@ filled          = sys.argv[8]
 num_points      = sys.argv[9]
 preFilter_masks = sys.argv[10]
 target_size     = sys.argv[11]
+# Optional 12th arg: input image's microns/pixel. "auto"/omitted tries OME
+# PhysicalSizeX/Y or the TIFF XResolution/YResolution tags first (see
+# Masquerade.get_source_resolution); pass a number to override/force it.
+resolution_arg  = sys.argv[12] if len(sys.argv) > 12 else 'auto'
 
 from Masquerade import Masquerade
 
@@ -35,6 +39,11 @@ filled          = filled == 'True'
 
 if marker_metadata == 'None':
 	marker_metadata = None
+
+if resolution_arg in (None, '', 'auto', 'None'):
+	masquerade.resolution_um_per_px = None
+else:
+	masquerade.resolution_um_per_px = float(resolution_arg)
 
 print('='*60)
 print('MASQUERADE CONFIGURATION')
@@ -50,6 +59,7 @@ print('fill circle:     ' + str(filled))
 print('num points:      ' + str(num_points))
 print('pre-filter masks:' + str(preFilter_masks))
 print('target size      --> ' + str(target_size))
+print('resolution       --> ' + (resolution_arg if masquerade.resolution_um_per_px is None else f'{masquerade.resolution_um_per_px} um/px (override)'))
 print('='*60)
 
 PYRAMIDAL_TILE_SIZE  = 512
@@ -71,12 +81,12 @@ print('PROCESSING STEPS')
 print('='*60)
 
 # Step 1: Detect TIFF type
-print('\n[1/5] Detecting TIFF format...')
+print('\n[1/6] Detecting TIFF format...')
 tiff_type = masquerade.detect_tiff_type()
 print(f'      Format detected: {tiff_type.upper()}')
 
 # Step 2: Pre-process image
-print('\n[2/5] Pre-processing image...')
+print('\n[2/6] Pre-processing image...')
 print(f'      Raw size before processing: {masquerade.raw_size} GB')
 
 image, set_subset_x, set_subset_y, spatial_metadata = masquerade.PreProcessImage()
@@ -86,7 +96,7 @@ print(f'      Image shape: {image.shape}')
 print(f'      Compression factor: {masquerade.compression_factor}')
 
 # Step 3: Generate circle masks
-print('\n[3/5] Generating circle masks...')
+print('\n[3/6] Generating circle masks...')
 
 print(f'      Validating spatial annotations...')
 print(f'      File: {metadata}')
@@ -116,7 +126,7 @@ channels = masquerade.get_circle_masks(
 print(f'      Generated {len(channels)} mask channels')
 
 # Step 4: Process marker channels and prepare output path
-print('\n[4/5] Processing marker channels...')
+print('\n[4/6] Processing marker channels...')
 
 import os
 
@@ -179,7 +189,7 @@ out_path = os.path.join(out_dir, out_filename)
 print(f'      Final output path: {out_path}')
 
 # Step 5: Write output
-print('\n[5/5] Writing OME-BigTIFF output...')
+print('\n[5/6] Writing OME-BigTIFF output...')
 print(f'      Output file: {out_path}')
 print(f'      Number of channels: {len(channels)}')
 
@@ -188,18 +198,50 @@ if out_dir_final and not os.path.exists(out_dir_final):
 	print(f'      Creating output directory: {out_dir_final}')
 	os.makedirs(out_dir_final, exist_ok=True)
 
+# Resolved here (rather than left to write_ome_bigTiff) so the same values
+# both go into the OME-XML's PhysicalSizeX/Y below and get logged in Step 6.
+out_um_x, out_um_y, res_source = masquerade.get_output_resolution()
+print(f'      Resolution for OME-XML: {out_um_x}, {out_um_y} um/px (source: {res_source})')
+
 masquerade.write_ome_bigTiff(
 	channels=channels,
 	out=out_path,
 	channels_to_keep=list(channels.keys()),
 	tile_size=PYRAMIDAL_TILE_SIZE,
 	compression=PYRAMIDAL_COMPRESSION,
+	um_per_px_x=out_um_x,
+	um_per_px_y=out_um_y,
 )
+
+# Step 6: Write pixel-to-micron metadata table
+# (duplicates the PhysicalSizeX/Y now embedded in out_path's OME-XML above,
+# plus the crop offset, in one place that's easy to scan across many runs)
+print('\n[6/6] Writing pixel-to-micron metadata table...')
+
+output_shape = next(iter(channels.values())).shape
+crop_x_min = int(np.min(set_subset_x)) if adjust_coords else 0
+crop_y_min = int(np.min(set_subset_y)) if adjust_coords else 0
+
+metadata_base = out_path[:-len('.ome.tiff')] if out_path.endswith('.ome.tiff') else out_path
+metadata_csv_path = f'{metadata_base}_pixel_metadata.csv'
+
+pixel_metadata = masquerade.write_pixel_metadata(
+	out_tiff_path=out_path,
+	out_csv_path=metadata_csv_path,
+	output_shape=output_shape,
+	crop_x_min=crop_x_min,
+	crop_y_min=crop_y_min,
+)
+print(f'      Resolution source:   {pixel_metadata["resolution_source"]}')
+print(f'      Input um/px  (x,y):  {pixel_metadata["input_um_per_px_x"]}, {pixel_metadata["input_um_per_px_y"]}')
+print(f'      Output um/px (x,y):  {pixel_metadata["output_um_per_px_x"]}, {pixel_metadata["output_um_per_px_y"]}')
+print(f'      Metadata table:      {metadata_csv_path}')
 
 print('\n' + '='*60)
 print('PROCESSING COMPLETE')
 print('='*60)
 print(f'Output saved to: {out_path}')
+print(f'Pixel metadata:  {metadata_csv_path}')
 print(f'Total channels: {len(channels)}')
 print(f'Final size: ~{masquerade.target_size if compress else masquerade.raw_size} GB')
 print('='*60 + '\n')

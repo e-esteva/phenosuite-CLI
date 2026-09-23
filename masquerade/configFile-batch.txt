@@ -17,6 +17,13 @@ compress=True
 target_size=10
 preFilter_masks=True
 
+# microns per pixel of the ORIGINAL input image (before any crop/compression).
+# "auto" reads OME PhysicalSizeX/Y or the TIFF XResolution/YResolution tags
+# from the image itself; set a number here to override/force it when the
+# image has no usable resolution metadata. Always written to
+# <output>_pixel_metadata.csv regardless of which source was used.
+resolution_um_per_px=auto
+
 # circle mask params:
 filled=True
 radius=5
