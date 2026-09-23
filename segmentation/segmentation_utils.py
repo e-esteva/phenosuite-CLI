@@ -470,9 +470,18 @@ def run_segmentation(
     outputs["mask"] = mask_path
 
     if export_centroids:
+        centroids_df = extract_centroids(mask)
+
         centroids_path = os.path.join(out_dir, f"{label}_centroids.csv")
-        extract_centroids(mask).to_csv(centroids_path, index=False)
+        centroids_df.to_csv(centroids_path, index=False)
         outputs["centroids"] = centroids_path
+
+        # Same table as Parquet: smaller on disk and lets column-projecting
+        # readers (e.g. the PhenoSuite GUI's Analysis Engine) pull just the
+        # schema or one column without parsing the whole file.
+        centroids_parquet_path = os.path.join(out_dir, f"{label}_centroids.parquet")
+        centroids_df.to_parquet(centroids_parquet_path, index=False)
+        outputs["centroids_parquet"] = centroids_parquet_path
 
     if export_overlay:
         overlay_path = os.path.join(out_dir, f"{label}_overlay.png")

@@ -42,6 +42,10 @@ Outputs (written to --out-dir, prefixed with --label):
                             intensities you join onto it) drops straight into
                             RunPhenomenalist / masquerade regardless of which
                             route produced it.
+  {label}_centroids.parquet  same table as the CSV, written alongside it
+                            (needs pyarrow). Smaller on disk; lets column-
+                            projecting readers pull the schema or one column
+                            without parsing the whole file.
   {label}_overlay.png       nuclear channel with mask boundaries in red (QC)
   {label}_provenance.json   inputs, route, parameters, timing, git SHA
 
@@ -128,7 +132,7 @@ def build_parser():
     misc.add_argument("--no-overlay", dest="export_overlay", action="store_false", default=True,
                        help="skip the QC overlay PNG")
     misc.add_argument("--no-centroids", dest="export_centroids", action="store_false", default=True,
-                       help="skip the centroids CSV")
+                       help="skip the centroids CSV and Parquet outputs")
     misc.add_argument("--seed", type=int, default=42, help="RNG seed [default: 42]")
 
     return parser
