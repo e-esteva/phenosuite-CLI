@@ -23,8 +23,10 @@ echo ${relevant_markers}
 
 mkdir -p run-logs
 
-# Step 1: Generate masks — outputs a .ome.tiff with manual OME-XML
-python masquerade_interface.py ${image} ${spatial_metadata} ${outPath} ${relevant_markers} ${adjust_coords} ${compress} ${radius} ${filled} ${num_points} ${preFilter_masks} ${target_size}
+# Step 1: Generate masks — outputs a .ome.tiff with manual OME-XML, plus a
+# _pixel_metadata.csv mapping output pixels to microns (see resolution_um_per_px
+# in configFile-batch.txt)
+python masquerade_interface.py ${image} ${spatial_metadata} ${outPath} ${relevant_markers} ${adjust_coords} ${compress} ${radius} ${filled} ${num_points} ${preFilter_masks} ${target_size} ${resolution_um_per_px:-auto}
 
 # Step 2: Convert large files to pyramidal OME-TIFF via bfconvert if >= 4GB
 # Small files (<4GB) are written as .ome.tiff and QuPath reads them directly

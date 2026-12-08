@@ -12,6 +12,7 @@ dependencies:
 
   # CRAN deps of phenomenalist (from its DESCRIPTION)
   - r-cowplot
+  - r-arrow            # reads .parquet segmentation tables (e.g. segmentation's _centroids.parquet)
   - r-data.table
   - r-dplyr
   - r-fnn

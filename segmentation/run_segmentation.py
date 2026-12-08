@@ -3,12 +3,14 @@
 run_segmentation.py
 ====================
 CLI entry point for the PhenoSuite segmentation module. Routes a single
-multi-channel image through one of four cell-segmentation backends:
+multi-channel image through one of several cell-segmentation backends:
 
   sam       Segment Anything (Meta) — promptless automatic mask generation
   mesmer    DeepCell Mesmer         — nuclear + whole-cell segmentation
   stardist  StarDist                — star-convex nuclei segmentation
-  cellpose  Cellpose                — generalist nuclei / cytoplasm segmentation (default)
+  cpsam_v2  Cellpose 4 SAM v2       — shortcut: cellpose route, model cpsam_v2
+  cpdino    Cellpose 4 DINO         — shortcut: cellpose route, model cpdino
+  cellpose  Cellpose 4              — generalist nuclei / cytoplasm segmentation (default)
 
 Usage:
   python run_segmentation.py --image=PATH --out-dir=DIR [options]
@@ -35,13 +37,18 @@ with NULL (never with 0).
 
 Outputs (written to --out-dir, prefixed with --label):
   {label}_mask.tif          uint32 label mask, same H x W as the input image
-  {label}_centroids.csv     label, y, x, area — one row per segmented object.
-                            Having label/y/x columns present matches the bare
-                            "Mesmer" segmentation fingerprint RunPhenomenalist
-                            auto-detects, so this file (plus any marker
-                            intensities you join onto it) drops straight into
-                            RunPhenomenalist / masquerade regardless of which
-                            route produced it.
+  {label}_centroids.csv     label, y, x, area, then one mean-intensity column
+                            per image channel (named by channel) — one row per
+                            segmented object. label/y/x matches the "Mesmer"
+                            segmentation fingerprint RunPhenomenalist
+                            auto-detects and the channel columns are its marker
+                            expression, so the file feeds RunPhenomenalist
+                            directly. --no-quantify drops the channel columns
+                            (the bare table is then not usable downstream).
+  {label}_centroids.parquet  same table as the CSV, written alongside it
+                            (needs pyarrow). Smaller on disk; lets column-
+                            projecting readers pull the schema or one column
+                            without parsing the whole file.
   {label}_overlay.png       nuclear channel with mask boundaries in red (QC)
   {label}_provenance.json   inputs, route, parameters, timing, git SHA
 
@@ -90,13 +97,13 @@ def build_parser():
     chan.add_argument("--nuclear-channel", dest="nuclear_channel", default=None,
                        help="channel name or 0-based index (e.g. DAPI) [default: auto-detect]")
     chan.add_argument("--membrane-channel", dest="membrane_channel", default=None,
-                       help="channel name or 0-based index for whole-cell routes [default: nuclear-only]")
+                       help="channel name or 0-based index for whole-cell routes [default: unset -> nuclear-only; never auto-detected]")
 
     params = parser.add_argument_group("route parameters")
     params.add_argument("--diameter", type=float, default=0.0,
                          help="expected object diameter in px for cellpose [default: 0 -> auto-estimate]")
-    params.add_argument("--cellpose-model", dest="cellpose_model", default="cyto3",
-                         help="cellpose model_type [default: cyto3]")
+    params.add_argument("--cellpose-model", dest="cellpose_model", default="cpsam_v2",
+                         help="Cellpose 4 pretrained model: cpsam_v2 | cpdino | cpdino-vitb | cpsam, or a path [default: cpsam_v2]")
     params.add_argument("--stardist-model", dest="stardist_model", default="2D_versatile_fluo",
                          help="pretrained StarDist2D model name [default: 2D_versatile_fluo]")
     params.add_argument("--sam-checkpoint", dest="sam_checkpoint", default=None,
@@ -128,7 +135,10 @@ def build_parser():
     misc.add_argument("--no-overlay", dest="export_overlay", action="store_false", default=True,
                        help="skip the QC overlay PNG")
     misc.add_argument("--no-centroids", dest="export_centroids", action="store_false", default=True,
-                       help="skip the centroids CSV")
+                       help="skip the centroids CSV and Parquet outputs")
+    misc.add_argument("--no-quantify", dest="quantify", action="store_false", default=True,
+                       help="write the bare label,y,x,area centroid table without per-channel mean "
+                            "intensities (the bare table is NOT usable by RunPhenomenalist)")
     misc.add_argument("--seed", type=int, default=42, help="RNG seed [default: 42]")
 
     return parser
@@ -177,6 +187,7 @@ def main(argv=None):
         gpu=args.gpu,
         export_overlay=args.export_overlay,
         export_centroids=args.export_centroids,
+        quantify=args.quantify,
         seed=args.seed,
     )
 

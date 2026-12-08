@@ -121,6 +121,9 @@ overlay_flag=()
 centroids_flag=()
 [[ "$(echo "${export_centroids}" | tr '[:lower:]' '[:upper:]')" == "FALSE" ]] && centroids_flag=(--no-centroids)
 
+quantify_flag=()
+[[ "$(echo "${quantify:-TRUE}" | tr '[:lower:]' '[:upper:]')" == "FALSE" ]] && quantify_flag=(--no-quantify)
+
 python "${SCRIPT_DIR}/run_segmentation.py" \
     --image="${image_tmp}" \
     --out-dir="${out_dir_tmp}" \
@@ -139,6 +142,6 @@ python "${SCRIPT_DIR}/run_segmentation.py" \
     --tile-size="${tile_size}" \
     --tile-overlap="${tile_overlap}" \
     --seed="${seed}" \
-    "${gpu_flag[@]}" "${overlay_flag[@]}" "${centroids_flag[@]}"
+    "${gpu_flag[@]}" "${overlay_flag[@]}" "${centroids_flag[@]}" "${quantify_flag[@]}"
 
 bash "${SCRIPT_DIR}/makeRunLog-batch.sh"

@@ -31,6 +31,7 @@ class Masquerade:
 		self.filter_img=False
 		self.compression_factor=1
 		self.tiff_type=None  # Will be detected: 'ome', 'qptiff', or 'standard'
+		self.resolution_um_per_px=None  # Optional user override; auto-detected from image metadata otherwise
 
 	def pullExt(self, file):
 		return re.split('[.]',file)[-1]
@@ -116,6 +117,110 @@ class Masquerade:
 				channel_names.append(f"Channel_{page.index}")
 
 		return channel_names
+
+	@staticmethod
+	def _rational_to_float(value):
+		"""tifffile returns RATIONAL tags as (numerator, denominator) tuples."""
+		if isinstance(value, tuple) and len(value) == 2:
+			num, den = value
+			return float(num) / float(den) if den else None
+		try:
+			return float(value)
+		except (TypeError, ValueError):
+			return None
+
+	@staticmethod
+	def _to_microns(value, unit):
+		"""Convert an OME PhysicalSize value to microns given its PhysicalSizeXUnit/PhysicalSizeYUnit."""
+		unit = (unit or 'µm').strip().lower()
+		per_micron = {
+			'µm': 1.0, 'um': 1.0, 'micron': 1.0, 'microns': 1.0, 'micrometer': 1.0, 'micrometre': 1.0,
+			'nm': 1e-3, 'nanometer': 1e-3,
+			'mm': 1e3, 'millimeter': 1e3,
+			'cm': 1e4, 'centimeter': 1e4,
+			'm': 1e6, 'meter': 1e6,
+		}
+		return value * per_micron.get(unit, 1.0)
+
+	def get_source_resolution(self):
+		"""Return (um_per_px_x, um_per_px_y, source): override -> OME PhysicalSizeX/Y -> TIFF resolution tags -> (None, None, 'unknown')."""
+		if self.resolution_um_per_px is not None:
+			um = float(self.resolution_um_per_px)
+			return um, um, 'user_override'
+
+		with TiffFile(self.image_source) as tif:
+			if tif.is_ome and tif.ome_metadata:
+				try:
+					root = ElementTree.fromstring(tif.ome_metadata)
+					pixels = None
+					for ns_uri in (
+						'http://www.openmicroscopy.org/Schemas/OME/2016-06',
+						'http://www.openmicroscopy.org/Schemas/OME/2015-01',
+						'http://www.openmicroscopy.org/Schemas/OME/2013-06',
+					):
+						pixels = root.find(f'.//{{{ns_uri}}}Pixels')
+						if pixels is not None:
+							break
+
+					if pixels is not None and pixels.get('PhysicalSizeX'):
+						x = float(pixels.get('PhysicalSizeX'))
+						y = float(pixels.get('PhysicalSizeY', pixels.get('PhysicalSizeX')))
+						x = self._to_microns(x, pixels.get('PhysicalSizeXUnit', 'µm'))
+						y = self._to_microns(y, pixels.get('PhysicalSizeYUnit', pixels.get('PhysicalSizeXUnit', 'µm')))
+						return x, y, 'ome_physical_size'
+				except Exception as e:
+					print(f"Could not parse OME PhysicalSize metadata: {e}")
+
+			try:
+				page = tif.pages[0]
+				xres_tag = page.tags.get('XResolution')
+				yres_tag = page.tags.get('YResolution')
+				unit_tag = page.tags.get('ResolutionUnit')
+				unit = unit_tag.value if unit_tag is not None else 2  # TIFF default: inch
+
+				if xres_tag is not None and yres_tag is not None and unit in (2, 3):
+					x_px_per_unit = self._rational_to_float(xres_tag.value)
+					y_px_per_unit = self._rational_to_float(yres_tag.value)
+					if x_px_per_unit and y_px_per_unit:
+						um_per_unit = 10000.0 if unit == 3 else 25400.0
+						return um_per_unit / x_px_per_unit, um_per_unit / y_px_per_unit, 'tiff_resolution_tag'
+			except Exception as e:
+				print(f"Could not parse TIFF resolution tags: {e}")
+
+		return None, None, 'unknown'
+
+	def get_output_resolution(self):
+		"""Return (out_um_per_px_x, out_um_per_px_y, source) for THIS run's OUTPUT pixel grid: input resolution / compression_factor."""
+		um_x, um_y, source = self.get_source_resolution()
+		cf = self.compression_factor if self.compress else 1.0
+		out_x = (um_x / cf) if um_x is not None else None
+		out_y = (um_y / cf) if um_y is not None else None
+		return out_x, out_y, source
+
+	def write_pixel_metadata(self, out_tiff_path, out_csv_path, output_shape, crop_x_min=0, crop_y_min=0):
+		"""Write the pixel<->micron table alongside the OME-TIFF, duplicating the PhysicalSizeX/Y _build_ome_xml now embeds and adding the crop offsets it doesn't."""
+		um_x, um_y, source = self.get_source_resolution()
+		out_um_x, out_um_y, _ = self.get_output_resolution()
+		cf = self.compression_factor if self.compress else 1.0
+
+		row = {
+			'output_file':        os.path.basename(out_tiff_path),
+			'image_source':       self.image_source,
+			'tiff_type':          self.tiff_type,
+			'resolution_source':  source,
+			'input_um_per_px_x':  um_x,
+			'input_um_per_px_y':  um_y,
+			'compression_factor': cf,
+			'output_um_per_px_x': out_um_x,
+			'output_um_per_px_y': out_um_y,
+			'output_height_px':   output_shape[0],
+			'output_width_px':    output_shape[1],
+			'crop_x_min':         crop_x_min,
+			'crop_y_min':         crop_y_min,
+		}
+
+		pd.DataFrame([row]).to_csv(out_csv_path, index=False)
+		return row
 
 	def PreProcessImage(self):
 		# Detect TIFF type
@@ -408,12 +513,8 @@ class Masquerade:
 		return channels
 
 	@staticmethod
-	def _build_ome_xml(channel_names, shape, dtype):
-		"""
-		Manually construct OME-XML with explicit Channel Name and
-		SamplesPerPixel=1 per channel. Used for the >=4GB path so
-		bfconvert reads and preserves channel names correctly.
-		"""
+	def _build_ome_xml(channel_names, shape, dtype, um_per_px_x=None, um_per_px_y=None):
+		"""Manually built OME-XML (Channel Name + SamplesPerPixel=1 per channel; PhysicalSizeX/Y when known) so bfconvert/QuPath read names and scale correctly."""
 		import html
 
 		n_channels, size_y, size_x = shape
@@ -432,6 +533,13 @@ class Masquerade:
 			for i in range(n_channels)
 		)
 
+		physical_size_attrs = ''
+		if um_per_px_x is not None and um_per_px_y is not None:
+			# No *Unit attrs: ImageDescription is a 7-bit-ASCII TIFF tag (no "µm"), and the OME schema already defaults it to micrometers.
+			physical_size_attrs = (
+				' PhysicalSizeX="{x}" PhysicalSizeY="{y}"'
+			).format(x=round(um_per_px_x, 6), y=round(um_per_px_y, 6))
+
 		return (
 			'<?xml version="1.0" encoding="UTF-8"?>'
 			'<OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06"'
@@ -445,7 +553,8 @@ class Masquerade:
 			' SizeZ="1" SizeT="1"'
 			' DimensionOrder="XYCZT"'
 			' Interleaved="false"'
-			' BigEndian="false">'
+			' BigEndian="false"'
+			'{physical_size_attrs}>'
 			'{channel_lines}'
 			'{tiffdata_lines}'
 			'</Pixels>'
@@ -456,12 +565,13 @@ class Masquerade:
 			size_x=size_x,
 			size_y=size_y,
 			n_channels=n_channels,
+			physical_size_attrs=physical_size_attrs,
 			channel_lines=channel_lines,
 			tiffdata_lines=tiffdata_lines,
 		)
 
 	@staticmethod
-	def write_ome_bigTiff(channels, out, channels_to_keep, tile_size=512, compression=None, pyramid_levels=None, write_mode='ome'):
+	def write_ome_bigTiff(channels, out, channels_to_keep, tile_size=512, compression=None, pyramid_levels=None, write_mode='ome', um_per_px_x=None, um_per_px_y=None):
 		"""
 		Write a multi-channel ImageJ TIFF readable by QuPath.
 
@@ -493,6 +603,7 @@ class Masquerade:
 		print(f"  Uncompressed size: {uncompressed_gb:.2f} GB")
 		print(f"  BigTIFF: {use_bigtiff}")
 		print(f"  Non-zero: {np.count_nonzero(new_tiff):,} / {new_tiff.size:,} ({100*np.count_nonzero(new_tiff)/new_tiff.size:.3f}%)")
+		print(f"  Pixel size: {f'{um_per_px_x} x {um_per_px_y} um/px' if um_per_px_x is not None else 'unknown (no PhysicalSizeX/Y written)'}")
 
 		if np.count_nonzero(new_tiff) == 0:
 			print("  ⚠️  CRITICAL WARNING: Output data is completely empty!")
@@ -505,7 +616,7 @@ class Masquerade:
 		}
 		if use_bigtiff:
 			# >= 4GB: BigTIFF with manual OME-XML — bfconvert will pyramidalize
-			ome_xml = Masquerade._build_ome_xml(channel_names, new_tiff.shape, new_tiff.dtype)
+			ome_xml = Masquerade._build_ome_xml(channel_names, new_tiff.shape, new_tiff.dtype, um_per_px_x, um_per_px_y)
 			page_kwargs = {'photometric': 'minisblack', 'metadata': None}
 			if tile_size is not None:
 				page_kwargs['tile'] = (tile_size, tile_size)
@@ -520,7 +631,7 @@ class Masquerade:
 			# < 4GB: same manual OME-XML, no bigtiff.
 			# Output must be .ome.tiff so QuPath uses Bio-Formats reader
 			# which reads the channel names from the OME-XML.
-			ome_xml = Masquerade._build_ome_xml(channel_names, new_tiff.shape, new_tiff.dtype)
+			ome_xml = Masquerade._build_ome_xml(channel_names, new_tiff.shape, new_tiff.dtype, um_per_px_x, um_per_px_y)
 			page_kwargs = {'photometric': 'minisblack', 'metadata': None}
 			if tile_size is not None:
 				page_kwargs['tile'] = (tile_size, tile_size)

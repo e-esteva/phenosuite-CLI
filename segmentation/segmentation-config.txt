@@ -14,16 +14,16 @@ configFile=segmentation-config.txt
 image=batch-inputs/images.txt                       # multi-channel TIFF / OME-TIFF / QPTIFF path
 out_dirs=batch-inputs/out_dirs.txt                   # output directory per image
 labels=batch-inputs/labels.txt                       # output filename prefix (NULL -> image basename)
-methods=batch-inputs/methods.txt                     # sam | mesmer | stardist | cellpose (NULL -> default_method)
+methods=batch-inputs/methods.txt                     # sam | mesmer | stardist | cellpose | cpsam_v2 | cpdino (NULL -> default_method)
 nuclear_channels=batch-inputs/nuclear_channels.txt   # channel name or index (NULL -> auto-detect DAPI/Hoechst)
-membrane_channels=batch-inputs/membrane_channels.txt # channel name or index (NULL -> nuclear-only)
+membrane_channels=batch-inputs/membrane_channels.txt # channel name or index (NULL -> nuclear-only; never auto-detected)
 
 # ---------------------------------------------------------------------------
 # Route + shared parameters (global — apply to every image in the batch)
 # ---------------------------------------------------------------------------
-default_method=cellpose      # sam | mesmer | stardist | cellpose — used when methods.txt row is NULL
+default_method=cellpose      # sam | mesmer | stardist | cellpose | cpsam_v2 | cpdino — used when methods.txt row is NULL
 diameter=0                   # cellpose expected object diameter in px (0 = auto-estimate)
-cellpose_model=cyto3
+cellpose_model=cpsam_v2
 stardist_model=2D_versatile_fluo
 sam_model_type=vit_b         # vit_h | vit_l | vit_b — must match sam_checkpoint
 sam_checkpoint=              # path to a downloaded SAM ViT checkpoint .pth (required for method=sam)
@@ -36,7 +36,8 @@ tile_size=0                  # tile size in px for stardist/cellpose on large im
 tile_overlap=64              # tile overlap in px (stardist only)
 gpu=AUTO                     # TRUE | FALSE | AUTO — AUTO detects CUDA via torch
 export_overlay=TRUE          # write a boundary-overlay PNG per image
-export_centroids=TRUE        # write a label,y,x,area centroid CSV per image
+export_centroids=TRUE        # write the centroid CSV/Parquet per image
+quantify=TRUE                # add per-channel mean intensity columns to the centroid table (needed by RunPhenomenalist)
 seed=42
 
 # ---------------------------------------------------------------------------

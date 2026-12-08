@@ -206,20 +206,22 @@ def run_cellpose(nuclear, membrane, model_name, diameter, gpu, tile_size):
             "  (see segmentation/environment.yml)"
         ) from exc
 
-    model = models.Cellpose(gpu=gpu, model_type=model_name)
+    # Cellpose 4 API: CellposeModel(pretrained_model=...) replaces the removed
+    # models.Cellpose(model_type=...). Built-ins: cpsam_v2, cpdino, cpdino-vitb, cpsam.
+    model = models.CellposeModel(gpu=gpu, pretrained_model=model_name)
+    eval_kwargs = dict(diameter=(diameter if diameter and diameter > 0 else None))
     if membrane is not None:
+        # channel 1 = cytoplasm/membrane, channel 2 = nuclei
         img = np.stack([membrane, nuclear], axis=-1)
-        channels = [1, 2]
+        eval_kwargs["channel_axis"] = -1
     else:
         img = nuclear
-        channels = [0, 0]
 
-    eval_kwargs = dict(diameter=(diameter if diameter and diameter > 0 else None),
-                        channels=channels, tile=True)
-    if tile_size and tile_size > 0:
+    # SAM backbones have a fixed 256px tile; only DINO models accept a custom bsize.
+    if tile_size and tile_size > 0 and "dino" in str(model_name).lower():
         eval_kwargs["bsize"] = tile_size
 
-    masks, _flows, _styles, _diams = model.eval(img, **eval_kwargs)
+    masks, _flows, _styles = model.eval(img, **eval_kwargs)
     return masks.astype(np.uint32)
 
 
@@ -317,7 +319,9 @@ def run_sam(nuclear, membrane, checkpoint, model_type, gpu, max_side=SAM_DEFAULT
     return label_mask
 
 
-ROUTES = {"sam", "mesmer", "stardist", "cellpose"}
+# cpsam_v2 / cpdino are shortcuts for the cellpose route with that Cellpose 4 model.
+CELLPOSE_MODEL_ROUTES = {"cpsam_v2", "cpdino"}
+ROUTES = {"sam", "mesmer", "stardist", "cellpose"} | CELLPOSE_MODEL_ROUTES
 
 
 # ---------------------------------------------------------------------------
@@ -336,8 +340,9 @@ def extract_centroids(label_mask):
     columns present (order doesn't matter) matches the bare 'Mesmer'
     segmentation-table fingerprint RunPhenomenalist auto-detects
     (phenomenalist-utils.R: mesmer_base <- c("label","y","x")), so the
-    centroid CSV from any of the four routes drops straight into
-    RunPhenomenalist / masquerade without extra reformatting."""
+    centroid table from any route has the format RunPhenomenalist detects.
+    Marker intensities are joined on separately (quantify_markers); without
+    them the table is not usable by RunPhenomenalist."""
     from skimage.measure import regionprops_table
 
     props = regionprops_table(label_mask, properties=("label", "centroid", "area"))
@@ -348,6 +353,51 @@ def extract_centroids(label_mask):
         "area": props["area"],
     })
     return df[["label", "y", "x", "area"]]
+
+
+RESERVED_COLUMNS = {"label", "y", "x", "area", "size"}
+
+
+def quantify_markers(image_path, channel_names, label_mask, cache=None):
+    """Mean intensity per segmented object for EVERY channel, as a DataFrame
+    indexed by the same `label` values extract_centroids() emits.
+
+    Channels are decoded one page at a time (never the full stack), so peak
+    memory stays at roughly one channel plus the label vector regardless of
+    panel size. `cache` maps channel index -> already-decoded array (the
+    nuclear/membrane channels segmentation loaded anyway) so they are not
+    decoded twice. Column names are the channel names; names that collide with
+    the table's own columns or with each other get a `_marker` / `_<n>` suffix.
+    The mean is over every pixel of the object's mask, raw (un-normalised)
+    intensity, in the image's native units."""
+    cache = cache or {}
+    flat = label_mask.ravel().astype(np.intp)
+    n_bins = int(flat.max()) + 1 if flat.size else 1
+    counts = np.bincount(flat, minlength=n_bins).astype(np.float64)
+    labels = np.flatnonzero(counts)
+    labels = labels[labels != 0]
+
+    used, cols = set(RESERVED_COLUMNS), {}
+    for idx, name in enumerate(channel_names):
+        col = f"{name}_marker" if name in used else name
+        n = 2
+        while col in used:
+            col = f"{name}_{n}"
+            n += 1
+        used.add(col)
+
+        img = cache.get(idx)
+        if img is None:
+            img = read_channel(image_path, idx)
+        if img.shape != label_mask.shape:
+            raise ValueError(
+                f"channel '{name}' has shape {img.shape}, expected {label_mask.shape} "
+                "(mask shape); cannot quantify a channel stored at a different resolution"
+            )
+        sums = np.bincount(flat, weights=img.ravel().astype(np.float64), minlength=n_bins)
+        cols[col] = sums[labels] / counts[labels]
+        del img
+    return pd.DataFrame(cols, index=labels)
 
 
 def write_overlay(nuclear, label_mask, out_path):
@@ -384,7 +434,7 @@ def run_segmentation(
     nuclear_channel=None,
     membrane_channel=None,
     diameter=0.0,
-    cellpose_model="cyto3",
+    cellpose_model="cpsam_v2",
     stardist_model="2D_versatile_fluo",
     sam_checkpoint=None,
     sam_model_type="vit_b",
@@ -396,6 +446,7 @@ def run_segmentation(
     gpu=None,
     export_overlay=True,
     export_centroids=True,
+    quantify=True,
     seed=42,
 ):
     if method not in ROUTES:
@@ -422,10 +473,10 @@ def run_segmentation(
         )
     nuclear = read_channel(image_path, nuclear_idx)
 
-    membrane_idx, membrane_name = resolve_channel_index(
-        channel_names, membrane_channel,
-        fallback_patterns=(r"membrane", r"cd45", r"na.?k.?atpase", r"e.?cadherin"),
-    )
+    # No auto-detection for the membrane channel: unset means nuclear-only, so a
+    # panel that happens to contain CD45 / Na-K-ATPase / E-cadherin is never
+    # silently promoted to two-channel (Cellpose) or whole-cell (Mesmer) mode.
+    membrane_idx, membrane_name = resolve_channel_index(channel_names, membrane_channel)
     membrane = read_channel(image_path, membrane_idx) if membrane_idx is not None else None
 
     gpu_resolved = resolve_gpu(gpu)
@@ -443,7 +494,9 @@ def run_segmentation(
     print(f"gpu              --> {gpu_resolved}")
     print("=" * 60)
 
-    if method == "cellpose":
+    if method in CELLPOSE_MODEL_ROUTES:
+        cellpose_model = method
+    if method == "cellpose" or method in CELLPOSE_MODEL_ROUTES:
         mask = run_cellpose(nuclear, membrane, cellpose_model, diameter, gpu_resolved, tile_size)
     elif method == "stardist":
         mask = run_stardist(nuclear, stardist_model, tile_size, tile_overlap)
@@ -470,9 +523,27 @@ def run_segmentation(
     outputs["mask"] = mask_path
 
     if export_centroids:
+        centroids_df = extract_centroids(mask)
+        if quantify:
+            # Column order matters: RunPhenomenalist's Mesmer-format reader
+            # treats everything after label/y/x/area as a marker column.
+            marker_df = quantify_markers(
+                image_path, channel_names, mask,
+                cache={nuclear_idx: nuclear,
+                       **({membrane_idx: membrane} if membrane is not None else {})},
+            )
+            centroids_df = centroids_df.join(marker_df, on="label")
+
         centroids_path = os.path.join(out_dir, f"{label}_centroids.csv")
-        extract_centroids(mask).to_csv(centroids_path, index=False)
+        centroids_df.to_csv(centroids_path, index=False)
         outputs["centroids"] = centroids_path
+
+        # Same table as Parquet: smaller on disk and lets column-projecting
+        # readers (e.g. the PhenoSuite GUI's Analysis Engine) pull just the
+        # schema or one column without parsing the whole file.
+        centroids_parquet_path = os.path.join(out_dir, f"{label}_centroids.parquet")
+        centroids_df.to_parquet(centroids_parquet_path, index=False)
+        outputs["centroids_parquet"] = centroids_parquet_path
 
     if export_overlay:
         overlay_path = os.path.join(out_dir, f"{label}_overlay.png")
@@ -491,12 +562,13 @@ def run_segmentation(
         nuclear_channel=nuclear_name,
         membrane_channel=membrane_name,
         diameter=diameter,
-        cellpose_model=cellpose_model if method == "cellpose" else None,
+        cellpose_model=cellpose_model if (method == "cellpose" or method in CELLPOSE_MODEL_ROUTES) else None,
         stardist_model=stardist_model if method == "stardist" else None,
         sam_model_type=sam_model_type if method == "sam" else None,
         sam_max_side=sam_max_side if method == "sam" else None,
         resolution=resolution if method == "mesmer" else None,
         min_size=min_size,
+        quantify=bool(export_centroids and quantify),
         tile_size=tile_size,
         tile_overlap=tile_overlap,
         gpu=gpu_resolved,
