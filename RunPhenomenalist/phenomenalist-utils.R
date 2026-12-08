@@ -1,3 +1,150 @@
+# =============================================================================
+# Format-agnostic segmentation-table I/O
+#
+# Segmentation tables arrive as .tsv / .csv / .txt (optionally .gz) from HALO,
+# QuPath, Mesmer, CODEX, steinbock, ... and as .parquet from the segmentation
+# module. These helpers sniff the delimiter from the header line (instead of
+# assuming tab) and read only the columns that are needed.
+# =============================================================================
+
+# Strip a segmentation-table extension: .csv/.tsv/.txt[.gz] and .parquet.
+.seg_label <- function(path) {
+  sub("\\.(csv|tsv|txt|parquet)(\\.gz)?$", "", basename(path), ignore.case = TRUE)
+}
+
+.is_parquet <- function(path) grepl("\\.parquet$", path, ignore.case = TRUE)
+
+.first_line <- function(path) {
+  con <- if (grepl("\\.gz$", path, ignore.case = TRUE)) gzfile(path, "r") else file(path, "r")
+  on.exit(close(con))
+  readLines(con, n = 1, warn = FALSE)
+}
+
+# Most frequent of tab / comma / semicolon in the header line (tab wins ties,
+# matching the historical TSV assumption).
+.sniff_sep <- function(path) {
+  hdr <- .first_line(path)
+  seps <- c("\t", ",", ";")
+  counts <- vapply(seps, function(s) lengths(regmatches(hdr, gregexpr(s, hdr, fixed = TRUE))), 0L)
+  if (max(counts) == 0) "\t" else seps[which.max(counts)]
+}
+
+# Column names only, as a zero-row data.frame (so callers can use names()/ncol()).
+.read_seg_header <- function(path) {
+  if (.is_parquet(path)) {
+    if (!requireNamespace("arrow", quietly = TRUE)) {
+      stop("reading .parquet segmentation tables needs the 'arrow' R package ",
+           "(conda: r-arrow). Alternatively pass the matching .csv.")
+    }
+    nms <- arrow::ParquetFileReader$create(path)$GetSchema()$names
+    return(as.data.frame(stats::setNames(rep(list(logical(0)), length(nms)), nms),
+                         check.names = FALSE))
+  }
+  data.table::fread(path, nrows = 0, sep = .sniff_sep(path), data.table = FALSE)
+}
+
+# Read just `cols` (character vector of header names) as a data.frame.
+.read_seg_columns <- function(path, cols) {
+  if (.is_parquet(path)) {
+    return(as.data.frame(arrow::read_parquet(path, col_select = dplyr::all_of(cols))))
+  }
+  sep <- .sniff_sep(path)
+  all_cols <- names(.read_seg_header(path))
+  if (grepl("\\.gz$", path, ignore.case = TRUE)) {
+    # fread(select=) on a .gz decompresses the whole file into one buffer and
+    # hits R's 2^31-1 byte limit on large tables, so cut columns outside R.
+    # cut can't honour quoted fields containing the delimiter; if the header
+    # is quoted, fall back to fread's own parser.
+    if (grepl('"', .first_line(path), fixed = TRUE) && sep != "\t") {
+      return(data.table::fread(cmd = paste("gzip -dc", shQuote(path)), sep = sep,
+                               select = cols, data.table = FALSE))
+    }
+    idx <- paste(match(cols, all_cols), collapse = ",")
+    cmd <- paste0("gzip -dc ", shQuote(path), " | cut -d", shQuote(sep), " -f", idx)
+    return(data.table::fread(cmd = cmd, sep = sep, header = FALSE, skip = 1,
+                             col.names = cols, stringsAsFactors = FALSE, data.table = FALSE))
+  }
+  data.table::fread(path, sep = sep, select = cols, stringsAsFactors = FALSE, data.table = FALSE)
+}
+
+# =============================================================================
+# select_intensity_columns: generic expression-column picker for tables whose
+# layout matches no named fingerprint (HALO / QuPath / Mesmer / CODEX).
+# Matches columns whose normalised name contains "intensity" or "mean" together
+# with a compartment word, falling back to bare "...mean intensity" columns.
+# Names are normalised (lower case, non-alphanumerics -> space) on both sides so
+# marker lists that went through read.csv's name mangling still match.
+# Ported from the PhenoSuite Analysis Engine's phenomenalist-utils-shiny.R, but
+# reads the header only.
+# =============================================================================
+select_intensity_columns <- function(filepath,
+                                     failed_markers = NULL,
+                                     nuclear_markers = NULL,
+                                     prefer_cytoplasm = FALSE) {
+  original_names <- names(.read_seg_header(filepath))
+  normalize <- function(s) trimws(gsub("[^a-z0-9]+", " ", tolower(s)))
+  names_norm <- normalize(original_names)
+
+  has_measurement <- grepl("intensity|mean", names_norm)
+  cell_idx    <- which(grepl("cell", names_norm)      & has_measurement)
+  nucleus_idx <- which(grepl("nucleus", names_norm)   & has_measurement)
+  cyto_idx    <- which(grepl("cytoplasm", names_norm) & has_measurement)
+  all_intensity_idx <- which(grepl("cell|nucleus|cytoplasm|membrane", names_norm) & has_measurement)
+
+  if (length(all_intensity_idx) == 0) {
+    mean_intensity_idx <- which(grepl("mean intensity$", names_norm))
+    if (length(mean_intensity_idx) > 0) {
+      all_intensity_idx <- cell_idx <- nucleus_idx <- mean_intensity_idx
+    }
+  }
+  # Still nothing (e.g. plain "CD3 Mean" / "CD3_Intensity" columns): take every
+  # intensity/mean column that isn't a coordinate, shape or spread statistic.
+  if (length(all_intensity_idx) == 0) {
+    not_marker <- "centroid|area|perimeter|size|diameter|axis|std|dev|median|min|max|\\bx\\b|\\by\\b"
+    all_intensity_idx <- which(has_measurement & !grepl(not_marker, names_norm))
+    cell_idx <- nucleus_idx <- all_intensity_idx
+  }
+  message("select_intensity_columns: ", length(cell_idx), " cell, ", length(nucleus_idx),
+          " nucleus, ", length(cyto_idx), " cytoplasm, ", length(all_intensity_idx),
+          " total expression columns")
+
+  extract_marker_core <- function(s) {
+    s <- gsub("\\b(cell|nucleus|cytoplasm|membrane)\\b", "", s)
+    s <- gsub("\\b(intensity|mean|median|min|max|std|dev)\\b", "", s)
+    trimws(gsub("\\s+", " ", s))
+  }
+  marker_indices <- function(idx_pool, markers, cross_compartment = FALSE) {
+    if (is.null(markers) || length(markers) == 0) return(integer(0))
+    markers_norm <- normalize(markers)
+    pool_norm <- names_norm[idx_pool]
+    if (cross_compartment) {
+      markers_norm <- extract_marker_core(markers_norm)
+      pool_norm <- extract_marker_core(pool_norm)
+    }
+    unique(unlist(lapply(markers_norm, function(m) {
+      if (nchar(m) == 0) return(integer(0))
+      hits <- which(grepl(m, pool_norm, fixed = TRUE))
+      if (length(hits) == 0) message("  note: marker '", m, "' matched 0 columns")
+      idx_pool[hits]
+    })))
+  }
+
+  if (is.null(nuclear_markers)) {
+    selected_idx <- if (length(cell_idx) > 0) cell_idx else all_intensity_idx
+    drop_idx <- marker_indices(selected_idx, failed_markers, cross_compartment = TRUE)
+    if (length(drop_idx) > 0) selected_idx <- setdiff(selected_idx, drop_idx)
+  } else {
+    nuc_selected <- marker_indices(nucleus_idx, nuclear_markers)
+    other_pool <- if (prefer_cytoplasm && length(cyto_idx) > 0) cyto_idx
+                  else if (length(cell_idx) > 0) cell_idx
+                  else setdiff(all_intensity_idx, nucleus_idx)
+    drop_idx <- marker_indices(other_pool, c(nuclear_markers, failed_markers), cross_compartment = TRUE)
+    if (length(drop_idx) > 0) other_pool <- setdiff(other_pool, drop_idx)
+    selected_idx <- unique(c(nuc_selected, other_pool))
+  }
+  original_names[selected_idx]
+}
+
 #options(repos = c(CRAN = "https://cloud.r-project.org"))
 #remotes::install_version("matrixStats", version="1.1.0")
 plot_heatmap.mod=function(x, group_by, assay = "logcounts", out_dir = NULL,size.col=4,size.row=4,auto=F,segment=F){
@@ -332,7 +479,7 @@ create_object.mod=function (x, expression_cols = NULL, metadata_cols = NULL, ski
     # -------------------------------------------------------------------------
     file_path <- x
 
-    hdr <- data.table::fread(file_path, nrows=0, data.table=FALSE)
+    hdr <- .read_seg_header(file_path)
     all_cols <- names(hdr)
 
     # Resolve skip_cols against the header
@@ -348,20 +495,12 @@ create_object.mod=function (x, expression_cols = NULL, metadata_cols = NULL, ski
       keep_cols <- all_cols
     }
 
-    # Pass 2 — shell-pipe approach.
-    # fread(select=) still decompresses the full .gz into an internal buffer
-    # before filtering, which hits the 2^31-1 byte limit on large files.
-    # Using cmd= pipes zcat|cut through the shell so column selection and
-    # decompression happen outside R entirely — only the trimmed stream enters.
-    col_indices  <- which(all_cols %in% keep_cols)
-    col_idx_str  <- paste(col_indices, collapse = ",")
-    is_gz        <- grepl("\\.gz$", file_path, ignore.case = TRUE)
-    decomp_cmd   <- if (is_gz) paste0("zcat '", file_path, "'") else paste0("cat '", file_path, "'")
-    shell_cmd    <- paste0(decomp_cmd, " | cut -f", col_idx_str)
-
-    message("Reading file via shell pipe (", length(keep_cols), " of ",
-            length(all_cols), " columns): ", file_path)
-    x <- data.table::fread(cmd = shell_cmd, stringsAsFactors = FALSE, data.table = FALSE)
+    # Pass 2 — read only the surviving columns. .read_seg_columns handles
+    # .parquet, delimiter sniffing (tab/comma/semicolon), and pipes .gz files
+    # through gzip -dc|cut so decompression stays outside R (2^31-1 byte limit).
+    message("Reading ", length(keep_cols), " of ", length(all_cols),
+            " columns: ", file_path)
+    x <- .read_seg_columns(file_path, keep_cols)
 
     # skip_cols already applied via select= above; clear it so the later
     # skip_cols block inside the function body is a no-op
@@ -743,6 +882,8 @@ export_anndata.mod <- function(spe, out_dir, filename = "spe.h5ad", X_name = "co
 #              (e.g. "CD3: Cell: Mean").
 #   "halo"   — HALO-style table with "<marker> Cell/Nucleus/Cytoplasm Intensity"
 #              columns and/or HALO metadata columns (Classification, Completeness).
+#   "generic" — none of the above, but columns named like "<marker> ... Mean"
+#              or "... Intensity"; markers are picked by select_intensity_columns().
 #   "mesmer" — Mesmer-style table with a (label, y, x[, size, *_min/*_max])
 #              header block followed by bare marker columns.
 #   "codex"  — Per-cell quantitative export (CODEX / PhenoCycler / Visiopharm /
@@ -763,8 +904,7 @@ export_anndata.mod <- function(spe, out_dir, filename = "spe.h5ad", X_name = "co
 # ---------------------------------------------------------------------------
 .detect_segmentation_format <- function(x) {
   if (is.character(x) && length(x) == 1) {
-    hdr <- data.table::fread(x, nrows = 0)
-    cols <- names(hdr)
+    cols <- names(.read_seg_header(x))
   } else if (is.data.frame(x)) {
     cols <- names(x)
   } else {
@@ -790,6 +930,9 @@ export_anndata.mod <- function(spe, out_dir, filename = "spe.h5ad", X_name = "co
   # Mesmer: bare label/y/x header block.
   mesmer_base <- c("label", "y", "x")
   if (all(mesmer_base %in% cols)) return("mesmer")
+  # Unrecognised layout, but it has intensity/mean measurement columns: use the
+  # generic name-based selector (select_intensity_columns) instead of HALO rules.
+  if (any(grepl("intensity|mean", cols, ignore.case = TRUE))) return("generic")
   warning("Could not auto-detect segmentation format from column names; ",
           "assuming HALO. Pass skip_cols=<regex> to override.")
   "halo"
@@ -799,12 +942,18 @@ phenomenalist.preprocess=function(x,failed.markers=NULL,nuclear.markers=NULL,els
   if(is.null(failed.markers) & is.null(nuclear.markers)){
     return(NULL)
   }else{
-    HALO <- identical(.detect_segmentation_format(x), "halo")
+    fmt <- .detect_segmentation_format(x)
+    if (identical(fmt, "generic")) {
+      return(select_intensity_columns(x, failed_markers = failed.markers,
+                                      nuclear_markers = nuclear.markers,
+                                      prefer_cytoplasm = else.cytoplasm))
+    }
+    HALO <- identical(fmt, "halo")
     if(HALO){
       if(is.null(nuclear.markers)){
         # FIX: nrows=0 — only the header is needed to resolve column names.
         # The full file can exceed R's 2^31-1 byte string limit on large datasets.
-        x=data.table::fread(x, nrows=0)
+        x=.read_seg_header(x)
         
         names_original=names(x)
         names(x)=tolower(names(x))
@@ -820,7 +969,7 @@ phenomenalist.preprocess=function(x,failed.markers=NULL,nuclear.markers=NULL,els
         nuclear_markers=nuclear.markers
         
         # FIX: nrows=0 — only the header is needed to resolve column names.
-        x=data.table::fread(x, nrows=0)
+        x=.read_seg_header(x)
         names_original=names(x)
         names(x)=tolower(names(x))
         nuclear_markers=tolower(nuclear_markers)
@@ -868,13 +1017,13 @@ phenomenalist.preprocess=function(x,failed.markers=NULL,nuclear.markers=NULL,els
       
     }else{
       # FIX: nrows=0 — only column names are needed here; ncol() replaces dim(x)[2].
-      x=data.table::fread(x, nrows=0)
+      x=.read_seg_header(x)
       if('size' %in% colnames(x)){
         init.idx=4
       }else{
         init.idx=3
       }
-      init.idx=max(na.omit(match(c('label','y','x','size','y_min','x_min','y_max','x_max'),colnames(x))))+1
+      init.idx=max(na.omit(match(c('label','y','x','size','area','y_min','x_min','y_max','x_max'),colnames(x))))+1
 
       cell.intensity=colnames(x)[seq(init.idx,ncol(x))]
       if(!is.null(failed.markers)){

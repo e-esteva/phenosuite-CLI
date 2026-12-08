@@ -68,6 +68,9 @@ RunPhenomenalist=function(segmentation_file,failed.markers=NULL,nuclear.markers=
         # Nuclear counterstain.
         "DAPI"
       ),
+      # Unrecognised layout: expression columns are chosen explicitly by
+      # select_intensity_columns(); only push shape descriptors to metadata.
+      generic = "Perimeter|Circularity|Solidity|Caliper|Eccentricity|diameter|Blank|blank",
       codex  = paste0(
         # Keep only _Mean_intensity per marker; drop all other per-pixel stats.
         "_Max_intensity|_Min_intensity|_Median_intensity|",
@@ -88,8 +91,7 @@ RunPhenomenalist=function(segmentation_file,failed.markers=NULL,nuclear.markers=
     skip_cols <- paste0(skip_cols, "|", paste(failed.markers, collapse = "|"))
   }
 
-  labels.files=unlist(strsplit(data_loc,'[/]'))[length(unlist(strsplit(data_loc,'[/]')))]
-  label=unlist(strsplit(labels.files,'.csv'))[1]
+  label=.seg_label(data_loc)
 
   # by default NULL:
   expression.columns=phenomenalist.preprocess(segmentation_file,failed.markers = failed.markers,nuclear.markers = nuclear.markers,else.cytoplasm = else_cytoplasm)
