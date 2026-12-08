@@ -2,7 +2,7 @@
 
 Command-line interface for the core PhenoSuite pipelines, designed to run on SLURM-based HPC clusters. The repository bundles eight independent spatial-biology modules that operate on multiplexed tissue imaging and spatial-transcriptomics data (CODEX, multiplexed IF, HALO / Mesmer / QuPath segmentations, MERFISH):
 
-- **[segmentation](segmentation/)** — cell segmentation from multi-channel tissue images with four interchangeable routes: Segment Anything (SAM), DeepCell Mesmer, StarDist, and Cellpose (Python).
+- **[segmentation](segmentation/)** — cell segmentation from multi-channel tissue images with interchangeable routes: Segment Anything (SAM), DeepCell Mesmer, StarDist, and Cellpose 4 (default `cpsam_v2`, plus the `cpdino` DINO variant).
 - **[RunPhenomenalist](RunPhenomenalist/)** — cellular scaling, dimensionality reduction, and clustering from single-cell segmentation tables (R).
 - **[masquerade](masquerade/)** — circular cluster-mask generation for QuPath overlays on OME-TIFF / QPTIFF images (Python).
 - **[spatial-dynamics](spatial-dynamics/)** — pairwise log-odds and multi-cell-type neighborhood enrichment for spatial cell–cell relationships (Python).
@@ -11,7 +11,7 @@ Command-line interface for the core PhenoSuite pipelines, designed to run on SLU
 - **[pcf](pcf/)** — inhomogeneous pair correlation functions between cell types from Vectra-format annotation tables: per-interaction PCF curves, normalized-PCF tables, and reference-cell-type interaction violins (R).
 - **[gemma-phenotyper](gemma-phenotyper/)** — LLM cluster annotation with a Gemma model from HuggingFace weights, running offline on GPU nodes (R + Python).
 
-The **segmentation** module's centroid-table output feeds directly into **RunPhenomenalist**, whose downstream `mask-inputs/` output in turn feeds **masquerade** — the three modules form one segmentation → phenotyping → visualization chain.
+The **segmentation** module's centroid table (`label, y, x, area` plus one mean-intensity column per image channel) feeds directly into **RunPhenomenalist**, whose downstream `mask-inputs/` output in turn feeds **masquerade** — the three modules form one segmentation → phenotyping → visualization chain.
 
 Each module is a self-contained `sbatch`-driven array job: a config file declares parameters, line-aligned text files in `batch-inputs/` declare the samples, and one `sbatch …` command fans the batch out across array tasks.
 
@@ -48,7 +48,7 @@ phenosuite-CLI/
 ├── README.md
 ├── .gitignore
 │
-├── segmentation/                              # Python pipeline: SAM / Mesmer / StarDist / Cellpose routing
+├── segmentation/                              # Python pipeline: SAM / Mesmer / StarDist / Cellpose 4 (cpsam_v2, cpdino) routing
 │   ├── run_segmentation.py                   #   CLI wrapper (named flags; standalone-runnable)
 │   ├── segmentation_utils.py                 #   image I/O, channel resolution, per-route runners, exports
 │   ├── segmentation-config.txt               #   batch config (edit this)
@@ -242,7 +242,7 @@ cd segmentation/
 conda env create -f environment.yml
 ```
 
-[environment.yml](segmentation/environment.yml) installs `python=3.10`, `pytorch` + `torchvision`, and, via pip, all four backends: `cellpose`, `stardist` + `tensorflow`, `deepcell` + `tensorflow`, and `segment-anything`. That pulls in both PyTorch and TensorFlow, which is heavy and occasionally version-fussy on shared HPC modules — if you only need one or two routes, trim the `pip:` list to just those packages (see the comment block at the bottom of the file).
+[environment.yml](segmentation/environment.yml) installs `python=3.10`, `pytorch` + `torchvision`, and, via pip, all four backends: `cellpose>=4.0`, `stardist` + `tensorflow`, `deepcell` + `tensorflow`, and `segment-anything`. That pulls in both PyTorch and TensorFlow, which is heavy and occasionally version-fussy on shared HPC modules — if you only need one or two routes, trim the `pip:` list to just those packages (see the comment block at the bottom of the file).
 
 Also required at runtime:
 
@@ -705,16 +705,20 @@ Rscript run-gemma-phenotyper.R \
 
 #### What it does
 
-Segments cells from a multi-channel tissue image and routes the job through one of four interchangeable backends selected with `--method` (or the per-image `methods.txt` batch-input):
+Segments cells from a multi-channel tissue image and routes the job through one of several interchangeable backends selected with `--method` (or the per-image `methods.txt` batch-input):
 
 | Route | Backend | Typical use |
 |---|---|---|
 | `cellpose` (default) | [Cellpose](https://github.com/MouseLand/cellpose) | Generalist nuclei/cytoplasm segmentation; nuclear-only or two-channel "cyto" mode |
+| `cpsam_v2` | [Cellpose 4](https://cellpose.readthedocs.io/en/latest/models.html) CellposeSAM v2 | Shortcut for the cellpose route with `--cellpose-model=cpsam_v2` (SAM-ViTL backbone, 256px tiles) |
+| `cpdino` | Cellpose 4 CellposeDINO | Shortcut for the cellpose route with `--cellpose-model=cpdino` (DINOv3-ViTL; `--tile-size` sets `bsize`, default 384). `cpdino-vitb` is available via `--cellpose-model` |
 | `mesmer` | [DeepCell Mesmer](https://github.com/vanvalenlab/deepcell-tf) | Nuclear or whole-cell segmentation trained on multiplexed tissue images |
 | `stardist` | [StarDist](https://github.com/stardist/stardist) | Star-convex nuclei segmentation; strong on dense, round nuclei |
 | `sam` | [Segment Anything](https://github.com/facebookresearch/segment-anything) | Promptless automatic mask generation on a pseudo-RGB composite; no cell-type prior, boundaries are approximate |
 
-The nuclear (and, for whole-cell routes, membrane) channel is resolved from the image by name or 0-based index, or auto-detected by pattern (`DAPI`, `Hoechst`, …) when left unset. All four routes emit the same output contract, so downstream tooling doesn't need to know which one produced a given mask.
+**Cellpose 4 models.** The `cellpose` route uses the Cellpose 4 API (`CellposeModel(pretrained_model=...)`, requires `cellpose>=4.0`) and picks its model with `--cellpose-model` (default `cpsam_v2`). The `cpsam_v2` and `cpdino` routes are shortcuts that force that model regardless of `--cellpose-model`. Built-in models ([docs](https://cellpose.readthedocs.io/en/latest/models.html)): `cpsam_v2` (SAM-ViTL, June 2026), `cpdino` (DINOv3-ViTL), `cpdino-vitb` (smaller DINOv3-ViTB, `--cellpose-model` only), and the original `cpsam` (April 2025). Two-channel mode passes `[membrane, nuclear]` as channels 1 and 2. The legacy Cellpose 3 `cyto3` default is gone — update any config that sets `cellpose_model=cyto3`.
+
+The nuclear and membrane channels are resolved from the image by name or 0-based index. Only the nuclear channel is auto-detected by pattern (`DAPI`, `Hoechst`, …) when left unset; the membrane channel is **never** auto-detected — leaving it unset (or `NULL`) always means nuclear-only, even if the panel contains a CD45 or E-cadherin channel. Pass `--membrane-channel` explicitly to use two-channel (Cellpose) or whole-cell (Mesmer) mode. All routes emit the same output contract, so downstream tooling doesn't need to know which one produced a given mask.
 
 **Memory scaling on large multiplex images.** QPTIFF / OME-TIFF panels (CODEX, multiplexed IF) routinely carry 20-60+ marker channels, each stored as its own TIFF page. `run_segmentation.py` reads channel *names* from metadata only, then decodes just the 1-2 pages it actually needs (nuclear ± membrane) — it never loads the full channel stack into memory. For a 40-channel QPTIFF, that's roughly a 20x reduction versus decoding every channel, which is what makes a 1-4 GB QPTIFF practical on a single array-task's memory budget (`module1_mem` in the config).
 
@@ -730,7 +734,7 @@ Written under `--out-dir`, prefixed with `--label` (defaults to the image basena
 | File | Contents |
 |---|---|
 | `{label}_mask.tif` | uint32 label mask, same H × W as the input image |
-| `{label}_centroids.csv` | `label, y, x, area` — one row per segmented object. Having `label`/`y`/`x` columns present matches the bare **Mesmer** segmentation-table fingerprint that [RunPhenomenalist](#runphenomenalist) auto-detects, so this file (plus any marker intensities you join onto it) drops straight into RunPhenomenalist / masquerade regardless of which route produced it |
+| `{label}_centroids.csv` | `label, y, x, area` — one row per segmented object. Having `label`/`y`/`x` columns present matches the bare **Mesmer** segmentation-table fingerprint that [RunPhenomenalist](#runphenomenalist) auto-detects, so RunPhenomenalist auto-detects the format, then reads every column after `label, y, x, area` as marker expression. Those trailing columns are the **mean raw intensity over each object's mask, one per image channel** (named by channel; a channel named `label`/`x`/`y`/`area`/`size` gets a `_marker` suffix, duplicates get `_2`, …), so the file feeds RunPhenomenalist directly. Channels are quantified one at a time, so memory stays at about one channel. Pass `--no-quantify` (config: `quantify=FALSE`) for the bare `label, y, x, area` table, which RunPhenomenalist cannot use. Same columns whichever route produced the mask |
 | `{label}_centroids.parquet` | Same table as the CSV, written alongside it via `pandas.to_parquet` (needs `pyarrow`, now in [environment.yml](segmentation/environment.yml)). Smaller on disk and lets column-projecting readers (Arrow, DuckDB, the PhenoSuite GUI's Analysis Engine) pull just the schema or a single column without parsing the whole file — CSV remains the default/authoritative output, this is an additive sibling |
 | `{label}_overlay.png` | nuclear channel with mask boundaries drawn in red, for quick QC |
 | `{label}_provenance.json` | inputs, route, resolved channels, parameters, object count, timing, git SHA |
@@ -767,15 +771,15 @@ Required:
   --out-dir=DIR                output directory (created if missing)
 
 Route:
-  --method=STR                 sam | mesmer | stardist | cellpose         [default: cellpose]
+  --method=STR                 sam | mesmer | stardist | cellpose | cpsam_v2 | cpdino         [default: cellpose]
 
 Channels:
   --nuclear-channel=SPEC       channel name or 0-based index              [default: auto-detect]
-  --membrane-channel=SPEC      channel name or 0-based index              [default: nuclear-only]
+  --membrane-channel=SPEC      channel name or 0-based index              [default: nuclear-only; never auto-detected]
 
 Route parameters:
   --diameter=FLOAT             cellpose expected object diameter, px      [default: 0 -> auto-estimate]
-  --cellpose-model=STR         cellpose model_type                       [default: cyto3]
+  --cellpose-model=STR         cellpose 4 model (cpsam_v2|cpdino|cpdino-vitb|cpsam) [default: cpsam_v2]
   --stardist-model=STR         pretrained StarDist2D model name           [default: 2D_versatile_fluo]
   --sam-checkpoint=PATH        SAM ViT checkpoint .pth (required for sam)
   --sam-model-type=STR         vit_h | vit_l | vit_b                     [default: vit_b]
@@ -791,7 +795,8 @@ Misc:
   --label=STR                  output filename prefix                    [default: image basename]
   --gpu / --no-gpu              force GPU / CPU                          [default: auto-detect]
   --no-overlay                 skip the QC overlay PNG
-  --no-centroids                skip the centroids CSV
+  --no-centroids                skip the centroids CSV / Parquet
+  --no-quantify                 omit per-channel mean-intensity columns from the centroid table (then not usable by RunPhenomenalist)
   --seed=INT                    RNG seed                                 [default: 42]
   -h, --help                    show help and exit
 ```
@@ -816,9 +821,9 @@ Every file in [segmentation/batch-inputs/](segmentation/batch-inputs/) holds **o
 | `images.txt` | absolute path to the multi-channel image | `/data/sample1.ome.tiff` |
 | `out_dirs.txt` | output directory (created if missing) | `/data/sample1/out-segmentation` |
 | `labels.txt` | output filename prefix, or `NULL` (→ image basename) | `sample1` |
-| `methods.txt` | `sam` \| `mesmer` \| `stardist` \| `cellpose`, or `NULL` (→ `default_method`) | `cellpose` |
+| `methods.txt` | `sam` \| `mesmer` \| `stardist` \| `cellpose` \| `cpsam_v2` \| `cpdino`, or `NULL` (→ `default_method`) | `cellpose` |
 | `nuclear_channels.txt` | channel name or index, or `NULL` (→ auto-detect) | `DAPI` |
-| `membrane_channels.txt` | channel name or index, or `NULL` (→ nuclear-only) | `CD45` |
+| `membrane_channels.txt` | channel name or index, or `NULL` (→ nuclear-only, never auto-detected) | `CD45` |
 
 **To add an image:** append one line to each file above. The config's `batch_size=$(wc -l …)` will pick up the new count automatically.
 
@@ -830,19 +835,20 @@ Every file in [segmentation/batch-inputs/](segmentation/batch-inputs/) holds **o
 
 Reads single-cell segmentation measurements (one row per cell, one column per marker), builds a `SpatialExperiment` object, performs Leiden clustering at one or more resolutions, and emits marker-expression heatmaps, UMAP / spatial expression plots, and cluster assignments. Optionally assigns cell types using a manual gating template. The output `mask-inputs/` directory is formatted to feed directly into the **masquerade** module.
 
-Supports HALO-, Mesmer-, and QuPath-style segmentation tables out of the box. The format is **auto-detected from the column headers** at runtime:
+Supports HALO-, Mesmer-, QuPath-, and CODEX-style segmentation tables out of the box, plus a generic fallback for anything else with intensity/mean columns. The format is **auto-detected from the column headers** at runtime:
 
 | Format | Fingerprint |
 |---|---|
 | **QuPath** | Space-delimited `Centroid X [µm\|px]` / `Centroid Y [µm\|px]` columns, and/or colon-separated per-compartment means (e.g. `CD3: Cell: Mean`). Centroid unit suffixes are tolerated — `µm`, `px`, `pixels`, or no suffix are all resolved to `x` / `y`. |
 | **HALO** | `<marker> Cell/Nucleus/Cytoplasm/Membrane Intensity` columns and/or HALO metadata (`Classification`, `Completeness`). |
-| **Mesmer** | Bare `label, y, x[, size, …]` header block followed by per-marker columns. |
+| **Mesmer** | Bare `label, y, x[, size, area, …]` header block followed by per-marker columns. Every column after that block is read as marker expression. This is the format of the segmentation module's `{label}_centroids.csv` / `.parquet`. |
+| **Generic** | None of the above, but columns named like `CD3 Mean`, `CD3: Cell: Mean`, or `... Intensity`. Marker columns are picked by name (`intensity` / `mean`, ignoring coordinate, shape and spread-statistic columns); `--failed-markers` / `--nuclear-markers` are matched on normalised names. |
 
 Pass `--skip-cols=REGEX` to override the column-filter regex for custom schemas or when auto-detection picks wrong.
 
 #### Inputs
 
-- **Segmentation files** (CSV / TSV / TSV.gz): one row per cell, columns for `x`, `y`, and per-marker intensities. HALO, Mesmer, and QuPath layouts are all accepted — no flag needed.
+- **Segmentation files** (`.csv`, `.tsv`, `.txt`, each optionally `.gz`, or `.parquet`): one row per cell, columns for `x`, `y`, and per-marker intensities. The delimiter (tab, comma, or semicolon) is sniffed from the header line, so no flag is needed; `.parquet` needs the `arrow` R package (`r-arrow`, in [environment.yml](RunPhenomenalist/environment.yml)). Output is labelled by the file name with the table extension stripped.
 - Optional **phenotyping template** CSV with manual gating rules (`phenotyping_template` key in the config).
 
 #### Outputs
@@ -1585,7 +1591,7 @@ Line-aligned, one row per sample across every file in [gemma-phenotyper/batch-in
 
 ## Image preprocessing (QuPath crops for SAM)
 
-`--method=sam` refuses images wider than `--sam-max-side` px on the longest side (default 4096 — see [Known limitations](#known-limitations)), because `SamAutomaticMaskGenerator` has no tiling and no cell-biology prior and doesn't scale to whole-slide QPTIFF/OME-TIFF images. `cellpose`, `mesmer`, and `stardist` don't need this — they tile or scale internally — so this section only matters if you specifically want to try the SAM route on a region of interest.
+`--method=sam` refuses images wider than `--sam-max-side` px on the longest side (default 4096 — see [Known limitations](#known-limitations)), because `SamAutomaticMaskGenerator` has no tiling and no cell-biology prior and doesn't scale to whole-slide QPTIFF/OME-TIFF images. `cellpose`/`cpsam_v2`/`cpdino`, `mesmer`, and `stardist` don't need this — they tile or scale internally — so this section only matters if you specifically want to try the SAM route on a region of interest.
 
 If your images are managed in QuPath (as with [masquerade](masquerade/)'s output), it can crop a region and export it as a channel-metadata-preserving OME-TIFF directly, which drops straight into `segmentation/run_segmentation.py --image=...`.
 
@@ -1638,14 +1644,14 @@ configFile=segmentation-config.txt
 image=batch-inputs/images.txt                       # multi-channel TIFF / OME-TIFF / QPTIFF path
 out_dirs=batch-inputs/out_dirs.txt                   # output directory per image
 labels=batch-inputs/labels.txt                       # output filename prefix (NULL -> image basename)
-methods=batch-inputs/methods.txt                     # sam | mesmer | stardist | cellpose (NULL -> default_method)
+methods=batch-inputs/methods.txt                     # sam | mesmer | stardist | cellpose | cpsam_v2 | cpdino (NULL -> default_method)
 nuclear_channels=batch-inputs/nuclear_channels.txt   # channel name or index (NULL -> auto-detect DAPI/Hoechst)
-membrane_channels=batch-inputs/membrane_channels.txt # channel name or index (NULL -> nuclear-only)
+membrane_channels=batch-inputs/membrane_channels.txt # channel name or index (NULL -> nuclear-only; never auto-detected)
 
 # Route + shared parameters (global — apply to every image in the batch)
-default_method=cellpose      # sam | mesmer | stardist | cellpose — used when methods.txt row is NULL
-diameter=0                   # cellpose expected object diameter in px (0 = auto-estimate)
-cellpose_model=cyto3
+default_method=cellpose      # sam | mesmer | stardist | cellpose | cpsam_v2 | cpdino — used when methods.txt row is NULL
+diameter=0                   # Cellpose 4 expected object diameter in px (0 = auto-estimate)
+cellpose_model=cpsam_v2       # cpsam_v2 | cpdino | cpdino-vitb | cpsam | path to custom model (ignored for cpsam_v2/cpdino methods)
 stardist_model=2D_versatile_fluo
 sam_model_type=vit_b         # vit_h | vit_l | vit_b — must match sam_checkpoint
 sam_checkpoint=              # path to a downloaded SAM ViT checkpoint .pth (required for method=sam)
@@ -1653,11 +1659,12 @@ sam_max_side=4096            # safety guard: refuse method=sam above this many p
                               # side (SAM has no tiling / cell-biology prior) — 0 disables the guard
 resolution=0.5               # float (µm/pixel) — used by mesmer for cell sizing
 min_size=15                  # drop objects smaller than this many px (0 = no filter)
-tile_size=0                  # tile size in px for stardist/cellpose on large images (0 = auto/whole-image)
+tile_size=0                  # tile size in px for stardist / DINO Cellpose models on large images (0 = auto/whole-image)
 tile_overlap=64              # tile overlap in px (stardist only)
 gpu=AUTO                     # TRUE | FALSE | AUTO — AUTO detects CUDA via torch
 export_overlay=TRUE          # write a boundary-overlay PNG per image
-export_centroids=TRUE        # write a label,y,x,area centroid CSV per image
+export_centroids=TRUE        # write the centroid CSV/Parquet per image
+quantify=TRUE                # add per-channel mean intensity columns to the centroid table (needed by RunPhenomenalist)
 seed=42
 
 # SLURM parameters
@@ -1983,7 +1990,7 @@ SLURM's own `*_%j.err` / `*_%j.out` files land in the directory you ran `sbatch`
 
 ## Known limitations
 
-- **segmentation's `mesmer` and `sam` routes run whole-image inference only** — `--tile-size` / `--tile-overlap` are honored by `cellpose` and `stardist` (via `predict_instances_big`) but ignored (with a printed note) for `mesmer` and `sam`. Very large images may need to be cropped externally before running those two routes.
+- **segmentation's `mesmer` and `sam` routes run whole-image inference only** — `--tile-size` / `--tile-overlap` are honored by `stardist` (via `predict_instances_big`) and, as `bsize`, by the DINO Cellpose models (`cpdino`, `cpdino-vitb`; the SAM-based models use a fixed 256px tile and ignore it) but ignored (with a printed note) for `mesmer` and `sam`. Very large images may need to be cropped externally before running those two routes.
 - **segmentation's `environment.yml` bundles all four backends into one env**, which pulls in both PyTorch and TensorFlow — heavy and occasionally version-fussy on shared HPC modules. Trim the `pip:` list to the route(s) you actually use if you hit install conflicts (see the comment block at the bottom of [segmentation/environment.yml](segmentation/environment.yml)).
 - **segmentation's SAM route does not scale to whole-slide QPTIFFs, and is guarded accordingly.** `SamAutomaticMaskGenerator` has no tiling and no cell-biology prior — it runs Meta's ViT encoder once on a pseudo-RGB composite of the nuclear (+ membrane) channel. `run_sam()` refuses to run above `--sam-max-side` px on the longest side (default 4096) rather than silently burning GPU time on a slow, low-quality result; pass `--sam-max-side=0` (or a larger value) to override, but prefer `cellpose`, `mesmer`, or `stardist` for full QPTIFFs/OME-TIFFs and reserve `sam` for cropped ROIs.
 - **Site-specific paths.** [configFile-batch.txt:3-9](masquerade/configFile-batch.txt) contains hard-coded `/gpfs/data/abl/tric/…` paths that must be edited before use elsewhere. The RunPhenomenalist CLI no longer needs editing for this — it discovers sibling files from its own script directory and loads `library(phenomenalist)` from the normal R library path.
@@ -2009,11 +2016,11 @@ SLURM's own `*_%j.err` / `*_%j.out` files land in the directory you ran `sbatch`
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | Array task N silently runs on the wrong sample | `batch-inputs/*.txt` files have mismatched line counts | `wc -l batch-inputs/*.txt` — every file should report the same number |
-| segmentation: `--method=sam requires 'torch' and 'segment-anything'` (or similar for cellpose/stardist/mesmer) | The route-specific backend isn't installed in the active env | Install just that backend (see the pip hint in the error), or `conda env create -f segmentation/environment.yml` for all four |
+| segmentation: `--method=sam requires 'torch' and 'segment-anything'` (or similar for cellpose/cpsam_v2/cpdino/stardist/mesmer) | The route-specific backend isn't installed in the active env | Install just that backend (see the pip hint in the error), or `conda env create -f segmentation/environment.yml` for all four |
 | segmentation: `--sam-checkpoint is required when --method=sam` | No checkpoint configured | Download a ViT checkpoint from the [Segment Anything repo](https://github.com/facebookresearch/segment-anything#model-checkpoints) and set `sam_checkpoint=` in the config (or pass `--sam-checkpoint=PATH`) |
 | segmentation: `image is ... > --sam-max-side=4096` | SAM's whole-slide safety guard tripped — the image is larger than SAM can reasonably handle without tiling | Crop to a region of interest, switch to `cellpose`/`mesmer`/`stardist`, or override with `--sam-max-side=0` (no limit) / a larger value if you really want SAM on the full image |
 | segmentation: `could not resolve a nuclear channel from [...]` | Auto-detection found no `DAPI`/`Hoechst`-like channel name (common on plain TIFFs with no embedded metadata) | Pass `--nuclear-channel` explicitly as a name or 0-based index — remember `0` is a valid index here, not a sentinel |
-| segmentation produces very few / no objects | `--diameter` (cellpose) or the wrong channel resolved as nuclear | Check `{label}_overlay.png` and `{label}_provenance.json` for the resolved channel name; try `--diameter=0` for auto-estimation |
+| segmentation produces very few / no objects | `--diameter` (Cellpose) or the wrong channel resolved as nuclear | Check `{label}_overlay.png` and `{label}_provenance.json` for the resolved channel name; try `--diameter=0` for auto-estimation |
 | masquerade fails at the `bfconvert` step | `java/17.0.0` not loaded, or the partition `#SBATCH` header overrides the env | Confirm `module load java/17.0.0` in [run-masquerade-batch.sh:8](masquerade/run-masquerade-batch.sh); run `java -version` inside an interactive SLURM session |
 | `run-phenomenalist.R: error: RunPhenomenalist.R not found under …` | The wrapper could not auto-locate its siblings (rare — only happens when the script is copied without its directory, or run via a `source()` from another dir) | Set `PHENOMENALIST_DIR` to the directory containing `RunPhenomenalist.R` + `phenomenalist-utils.R` |
 | `phenomenalist package not available` | Neither `PHENOMENALIST_PKG_DIR` is set nor `library(phenomenalist)` succeeds | Install the `phenomenalist` R package, or set `PHENOMENALIST_PKG_DIR` to its `R/` source directory |

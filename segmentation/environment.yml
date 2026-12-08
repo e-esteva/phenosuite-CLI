@@ -17,7 +17,7 @@ dependencies:
   - pytorch
   - torchvision
   - pip:
-      - cellpose>=3.0
+      - cellpose>=4.0
       - stardist
       - tensorflow
       - deepcell
@@ -30,7 +30,7 @@ dependencies:
 # above accordingly, e.g. for cellpose-only:
 #
 #   pip:
-#     - cellpose>=3.0
+#     - cellpose>=4.0
 #
 # GPU builds of torch/tensorflow are site- and CUDA-version-specific — after
 # `conda env create`, verify with:
