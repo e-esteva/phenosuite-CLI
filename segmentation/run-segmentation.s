@@ -11,7 +11,20 @@
 
 set -euo pipefail
 
+# Locate the module directory (see segmentation-meta.s: sbatch runs a copy of
+# this script from SLURM's spool directory). segmentation-meta.s exports
+# SEGMENTATION_DIR through --export=ALL, so prefer that, then the script's own
+# directory, then the submit directory.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -n "${SEGMENTATION_DIR:-}" && -f "${SEGMENTATION_DIR}/segmentation-config.txt" ]]; then
+    SCRIPT_DIR="${SEGMENTATION_DIR}"
+elif [[ ! -f "${SCRIPT_DIR}/segmentation-config.txt" ]]; then
+    SCRIPT_DIR="${SLURM_SUBMIT_DIR:-${PWD}}"
+fi
+if [[ ! -f "${SCRIPT_DIR}/segmentation-config.txt" ]]; then
+    echo "run-segmentation.s: segmentation-config.txt not found in '${SCRIPT_DIR}'." >&2
+    exit 1
+fi
 export SEGMENTATION_DIR="${SCRIPT_DIR}"
 
 source "${SCRIPT_DIR}/segmentation-config.txt"

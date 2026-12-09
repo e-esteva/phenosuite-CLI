@@ -16,7 +16,20 @@
 
 set -euo pipefail
 
+# Locate the module directory. Under sbatch, SLURM executes a COPY of this
+# script from its own spool directory (/…/slurmd…/jobNNN/slurm_script), so
+# dirname of BASH_SOURCE is not the module directory there and the config
+# source below would fail. Fall back to the directory the job was submitted
+# from (the module directory, per the README: `cd segmentation/` first).
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ ! -f "${SCRIPT_DIR}/segmentation-config.txt" ]]; then
+    SCRIPT_DIR="${SLURM_SUBMIT_DIR:-${PWD}}"
+fi
+if [[ ! -f "${SCRIPT_DIR}/segmentation-config.txt" ]]; then
+    echo "segmentation-meta.s: segmentation-config.txt not found in '${SCRIPT_DIR}'." >&2
+    echo "  Run 'sbatch segmentation-meta.s' from the segmentation/ directory." >&2
+    exit 1
+fi
 export SEGMENTATION_DIR="${SCRIPT_DIR}"
 
 source "${SCRIPT_DIR}/segmentation-config.txt"
