@@ -261,6 +261,17 @@ def run_mesmer(nuclear, membrane, resolution, gpu=None):
 
     Input to torch-mesmer is channels-first (batch, 2, H, W), nuclear first.
     """
+    # torch-mesmer targets a newer scientific stack than this module's Python
+    # 3.10 / NumPy 1.2x / scikit-image 0.19 env, and fails at import time:
+    #  * it writes `np.typing.ArrayLike` without importing numpy.typing;
+    #  * it imports skimage.morphology.footprint_rectangle (scikit-image >= 0.25),
+    #    but only *calls* it when pixel_expansion is set (default 0).
+    # Provide both so the import succeeds on older stacks; a no-op on newer ones.
+    import numpy.typing  # noqa: F401
+    import skimage.morphology as _morph
+    if not hasattr(_morph, "footprint_rectangle"):
+        _morph.footprint_rectangle = lambda shape, dtype=np.uint8, **_kw: np.ones(shape, dtype=dtype)
+
     try:
         from torch_mesmer.mesmer import Mesmer
     except ImportError as exc:
