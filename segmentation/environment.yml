@@ -17,20 +17,18 @@ dependencies:
   - pytorch
   - torchvision
   - pip:
-      - cellpose>=4.0
+      - cellpose>=4.2
       - stardist
       - tensorflow
-      - deepcell
       - segment-anything @ git+https://github.com/facebookresearch/segment-anything.git
 
-# This single env installs all four routes (cellpose + stardist/tensorflow +
-# deepcell/tensorflow + SAM/torch) for convenience, but that pulls in both
-# PyTorch and TensorFlow, which is heavy and occasionally version-fussy on
-# shared HPC modules. If you only need one or two routes, trim the pip list
+# This single env installs the cellpose, stardist (tensorflow) and SAM routes
+# for convenience, but that pulls in both PyTorch and TensorFlow, which is
+# heavy and occasionally version-fussy on shared HPC modules. If you only need one or two routes, trim the pip list
 # above accordingly, e.g. for cellpose-only:
 #
 #   pip:
-#     - cellpose>=4.0
+#     - cellpose>=4.2
 #
 # GPU builds of torch/tensorflow are site- and CUDA-version-specific — after
 # `conda env create`, verify with:
@@ -38,3 +36,28 @@ dependencies:
 #   python -c "import tensorflow as tf; print(tf.config.list_physical_devices('GPU'))"
 # and reinstall the matching wheel from pytorch.org / tensorflow.org if either
 # reports no GPU on a GPU node.
+
+# Routes that need a manual step after `conda env create`:
+#
+#   cpdino / cpdino-vitb (Cellpose DINOv3 models) need the dinov3 package, which
+#   is not on PyPI and declares python>=3.11. On a python=3.10 env, install its
+#   dependencies normally and the package itself without dependencies:
+#     pip install regex submitit omegaconf ftfy scikit-learn torchmetrics termcolor
+#     pip install --no-deps --ignore-requires-python git+https://github.com/facebookresearch/dinov3
+#   (verified only by importing and running cpdino on a real image — if it fails
+#   with a Python-3.11 syntax/module error, use a python>=3.11 env instead.)
+#
+#   mesmer uses the PyTorch port, torch-mesmer (the TensorFlow `deepcell`
+#   package can no longer download weights: users.deepcell.org was removed).
+#   Check its pyproject before installing — it lists zarr>=3, which may not
+#   resolve on python=3.10, so try a dry run first:
+#     pip install --dry-run git+https://github.com/vanvalenlab/torch-mesmer
+#   If that fails on the Python version, install its dependencies yourself and
+#   use `pip install --no-deps git+https://github.com/vanvalenlab/torch-mesmer`.
+#   The weights are in the gated Hugging Face repo vanvalenlab/torch-mesmer:
+#   accept the license with your HF account and export HF_TOKEN.
+#
+#   CUDA: the default `pytorch` conda package can resolve to a CPU build. After
+#   creating the env, check torch.version.cuda is not None on a GPU node; if it
+#   is None, reinstall a CUDA wheel, e.g.
+#     pip install "torch==2.5.1+cu121" "torchvision==0.20.1+cu121" --index-url https://download.pytorch.org/whl/cu121

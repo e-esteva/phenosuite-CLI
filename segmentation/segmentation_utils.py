@@ -8,13 +8,13 @@ the PhenoSuite segmentation CLI.
 Four interchangeable routes share one input/output contract:
 
   sam       Segment Anything (Meta) — promptless automatic mask generation
-  mesmer    DeepCell Mesmer         — nuclear + whole-cell segmentation
+  mesmer    DeepCell Mesmer (torch-mesmer) — nuclear + whole-cell segmentation
   stardist  StarDist                — star-convex nuclei segmentation
   cellpose  Cellpose                — generalist nuclei / cytoplasm segmentation
 
 Sourced by run_segmentation.py. Only numpy / pandas / tifffile / scikit-image /
 matplotlib are imported at module load time — the heavy, route-specific
-backends (torch, tensorflow, deepcell, stardist, cellpose, segment-anything)
+backends (torch, tensorflow, torch-mesmer, stardist, cellpose, segment-anything)
 are imported lazily inside their respective run_* function so that `--help`
 and unrelated routes work without every backend installed.
 """
@@ -249,22 +249,46 @@ def run_stardist(nuclear, model_name, tile_size, tile_overlap):
     return labels.astype(np.uint32)
 
 
-def run_mesmer(nuclear, membrane, resolution):
+def run_mesmer(nuclear, membrane, resolution, gpu=None):
+    """Mesmer via vanvalenlab/torch-mesmer (the PyTorch port).
+
+    The original TensorFlow `deepcell` Mesmer downloads its weights through the
+    users.deepcell.org portal, which has been removed; DeepCell models are now
+    hosted on Hugging Face. torch-mesmer fetches
+    `vanvalenlab/torch-mesmer` into ~/.deepcell/models on first use. That repo
+    is gated: accept its (non-commercial) license on Hugging Face and provide a
+    token (HF_TOKEN env var, or `hf auth login`).
+
+    Input to torch-mesmer is channels-first (batch, 2, H, W), nuclear first.
+    """
     try:
-        from deepcell.applications import Mesmer
+        from torch_mesmer.mesmer import Mesmer
     except ImportError as exc:
         raise RuntimeError(
-            "--method=mesmer requires the 'deepcell' package (+ tensorflow).\n"
-            "  Install it with:  pip install deepcell tensorflow\n"
-            "  (see segmentation/environment.yml)"
+            "--method=mesmer requires the 'torch-mesmer' package (PyTorch).\n"
+            "  Install it with:  pip install git+https://github.com/vanvalenlab/torch-mesmer\n"
+            "  (see segmentation/environment.yml for notes)"
         ) from exc
 
     membrane_ch = membrane if membrane is not None else nuclear
     compartment = "whole-cell" if membrane is not None else "nuclear"
-    stack = np.stack([nuclear, membrane_ch], axis=-1)[np.newaxis, ...]
-    app = Mesmer()
-    labeled = app.predict(stack, image_mpp=resolution, compartment=compartment)
-    return labeled[0, ..., 0].astype(np.uint32)
+    stack = np.stack([nuclear, membrane_ch], axis=0)[np.newaxis, ...].astype(np.float32)
+    device = "cuda" if resolve_gpu(gpu) else "cpu"
+    try:
+        app = Mesmer(device=device)
+    except Exception as exc:
+        raise RuntimeError(
+            f"could not load the torch-mesmer weights ({type(exc).__name__}: {exc}).\n"
+            "  The weights live in the gated Hugging Face repo vanvalenlab/torch-mesmer:\n"
+            "  accept its license with your account, then set HF_TOKEN (or run `hf auth login`)."
+        ) from exc
+    labeled = np.squeeze(np.asarray(app.predict(stack, image_mpp=resolution, compartment=compartment)))
+    if labeled.ndim != 2:
+        raise RuntimeError(
+            f"unexpected torch-mesmer output shape {labeled.shape} for compartment={compartment!r}; "
+            "expected a single (H, W) label mask"
+        )
+    return labeled.astype(np.uint32)
 
 
 SAM_DEFAULT_MAX_SIDE = 4096
@@ -502,8 +526,8 @@ def run_segmentation(
         mask = run_stardist(nuclear, stardist_model, tile_size, tile_overlap)
     elif method == "mesmer":
         if tile_size and tile_size > 0:
-            print("note: --tile-size is ignored for method=mesmer (whole-image inference only)")
-        mask = run_mesmer(nuclear, membrane, resolution)
+            print("note: --tile-size is ignored for method=mesmer (torch-mesmer tiles internally)")
+        mask = run_mesmer(nuclear, membrane, resolution, gpu_resolved)
     elif method == "sam":
         if tile_size and tile_size > 0:
             print("note: --tile-size is ignored for method=sam (whole-image inference only)")
