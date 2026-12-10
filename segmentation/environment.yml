@@ -49,11 +49,16 @@ dependencies:
 #
 #   mesmer uses the PyTorch port, torch-mesmer (the TensorFlow `deepcell`
 #   package can no longer download weights: users.deepcell.org was removed).
-#   Check its pyproject before installing — it lists zarr>=3, which may not
-#   resolve on python=3.10, so try a dry run first:
-#     pip install --dry-run git+https://github.com/vanvalenlab/torch-mesmer
-#   If that fails on the Python version, install its dependencies yourself and
-#   use `pip install --no-deps git+https://github.com/vanvalenlab/torch-mesmer`.
+#   torch-mesmer's pyproject lists zarr>=3 (needs python>=3.11) but the Mesmer
+#   inference path never imports it, so install without dependencies and add the
+#   one it does need (huggingface_hub, for the weights download); `pip check`
+#   will keep naming zarr — that is expected. Dry-run first:
+#     pip install --dry-run --no-deps git+https://github.com/vanvalenlab/torch-mesmer
+#     pip install --no-deps git+https://github.com/vanvalenlab/torch-mesmer
+#     pip install huggingface_hub
+#   (On python 3.10 / numpy 1.23 / scikit-image 0.19 the *import* was checked to
+#   work, but only because run_mesmer() patches two small incompatibilities at
+#   runtime; a full inference run on a real image has not been confirmed yet.)
 #   The weights are in the gated Hugging Face repo vanvalenlab/torch-mesmer:
 #   accept the license with your HF account and export HF_TOKEN.
 #
