@@ -6,7 +6,7 @@ CLI entry point for the PhenoSuite segmentation module. Routes a single
 multi-channel image through one of several cell-segmentation backends:
 
   sam       Segment Anything (Meta) — promptless automatic mask generation
-  mesmer    DeepCell Mesmer         — nuclear + whole-cell segmentation
+  mesmer    DeepCell Mesmer (torch-mesmer) — nuclear + whole-cell segmentation
   stardist  StarDist                — star-convex nuclei segmentation
   cpsam_v2  Cellpose 4 SAM v2       — shortcut: cellpose route, model cpsam_v2
   cpdino    Cellpose 4 DINO         — shortcut: cellpose route, model cpdino
@@ -61,7 +61,7 @@ Route-specific notes:
             images are refused with an error rather than silently running
             slow and low-quality. Crop to an ROI first, pick another route,
             or pass --sam-max-side=0 / a larger value to override.
-  mesmer    Whole-image inference only; --tile-size is ignored.
+  mesmer    Tiles internally; --tile-size is ignored.
             Needs --resolution (microns/pixel) for correct cell sizing.
   stardist  Nuclei only. Set --tile-size > 0 to use predict_instances_big
             for images too large to fit in memory whole.

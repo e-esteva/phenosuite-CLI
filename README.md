@@ -242,7 +242,7 @@ cd segmentation/
 conda env create -f environment.yml
 ```
 
-[environment.yml](segmentation/environment.yml) installs `python=3.10`, `pytorch` + `torchvision`, and, via pip, all four backends: `cellpose>=4.0`, `stardist` + `tensorflow`, `deepcell` + `tensorflow`, and `segment-anything`. That pulls in both PyTorch and TensorFlow, which is heavy and occasionally version-fussy on shared HPC modules — if you only need one or two routes, trim the `pip:` list to just those packages (see the comment block at the bottom of the file).
+[environment.yml](segmentation/environment.yml) installs `python=3.10`, `pytorch` + `torchvision`, and, via pip, all four backends: `cellpose>=4.2`, `stardist` + `tensorflow`, and `segment-anything`; Mesmer (`torch-mesmer`) and the DINO Cellpose models (`dinov3`) need a manual step — see the notes at the bottom of that file. That pulls in both PyTorch and TensorFlow, which is heavy and occasionally version-fussy on shared HPC modules — if you only need one or two routes, trim the `pip:` list to just those packages (see the comment block at the bottom of the file).
 
 Also required at runtime:
 
@@ -712,7 +712,7 @@ Segments cells from a multi-channel tissue image and routes the job through one 
 | `cellpose` (default) | [Cellpose](https://github.com/MouseLand/cellpose) | Generalist nuclei/cytoplasm segmentation; nuclear-only or two-channel "cyto" mode |
 | `cpsam_v2` | [Cellpose 4](https://cellpose.readthedocs.io/en/latest/models.html) CellposeSAM v2 | Shortcut for the cellpose route with `--cellpose-model=cpsam_v2` (SAM-ViTL backbone, 256px tiles) |
 | `cpdino` | Cellpose 4 CellposeDINO | Shortcut for the cellpose route with `--cellpose-model=cpdino` (DINOv3-ViTL; `--tile-size` sets `bsize`, default 384). `cpdino-vitb` is available via `--cellpose-model` |
-| `mesmer` | [DeepCell Mesmer](https://github.com/vanvalenlab/deepcell-tf) | Nuclear or whole-cell segmentation trained on multiplexed tissue images |
+| `mesmer` | [DeepCell Mesmer, PyTorch port](https://github.com/vanvalenlab/torch-mesmer) (`torch-mesmer`) | Nuclear or whole-cell segmentation trained on multiplexed tissue images. Weights come from the **gated** Hugging Face repo `vanvalenlab/torch-mesmer` (non-commercial license): accept the license with your HF account and provide a token (`HF_TOKEN` or `hf auth login`). The TensorFlow `deepcell` package can no longer download weights — its users.deepcell.org portal was removed |
 | `stardist` | [StarDist](https://github.com/stardist/stardist) | Star-convex nuclei segmentation; strong on dense, round nuclei |
 | `sam` | [Segment Anything](https://github.com/facebookresearch/segment-anything) | Promptless automatic mask generation on a pseudo-RGB composite; no cell-type prior, boundaries are approximate |
 
@@ -803,7 +803,7 @@ Misc:
 
 Sentinels that mean *not set* for `--label`, `--nuclear-channel`, `--membrane-channel`, `--sam-checkpoint`, and per-image `batch-inputs/*.txt` rows: `NULL`, `null`, `NA`, `none`, `None`, `''` (empty). Unlike the other modules in this repo, **`0` is deliberately not a sentinel** here — it's a legitimate 0-based channel index (often the DAPI channel).
 
-`run_segmentation.py` is fully standalone-runnable, so you can debug a single image on a login/dev node without SLURM. Route-specific backends (`torch`, `tensorflow`, `cellpose`, `stardist`, `deepcell`, `segment-anything`) are imported lazily inside each route's runner function, so `--help` and unrelated routes work even if only some backends are installed; a missing backend fails with an install hint rather than a raw traceback.
+`run_segmentation.py` is fully standalone-runnable, so you can debug a single image on a login/dev node without SLURM. Route-specific backends (`torch`, `tensorflow`, `cellpose`, `stardist`, `torch_mesmer`, `segment-anything`) are imported lazily inside each route's runner function, so `--help` and unrelated routes work even if only some backends are installed; a missing backend fails with an install hint rather than a raw traceback.
 
 One environment variable pair controls provenance stamping:
 
@@ -1992,7 +1992,7 @@ SLURM's own `*_%j.err` / `*_%j.out` files land in the directory you ran `sbatch`
 
 ## Known limitations
 
-- **segmentation's `mesmer` and `sam` routes run whole-image inference only** — `--tile-size` / `--tile-overlap` are honored by `stardist` (via `predict_instances_big`) and, as `bsize`, by the DINO Cellpose models (`cpdino`, `cpdino-vitb`; the SAM-based models use a fixed 256px tile and ignore it) but ignored (with a printed note) for `mesmer` and `sam`. Very large images may need to be cropped externally before running those two routes.
+- **segmentation's `sam` route runs whole-image inference only, and `mesmer` tiles internally** — `--tile-size` / `--tile-overlap` are honored by `stardist` (via `predict_instances_big`) and, as `bsize`, by the DINO Cellpose models (`cpdino`, `cpdino-vitb`; the SAM-based models use a fixed 256px tile and ignore it) but ignored (with a printed note) for `mesmer` and `sam`. Very large images may need to be cropped externally before running `sam`.
 - **segmentation's `environment.yml` bundles all four backends into one env**, which pulls in both PyTorch and TensorFlow — heavy and occasionally version-fussy on shared HPC modules. Trim the `pip:` list to the route(s) you actually use if you hit install conflicts (see the comment block at the bottom of [segmentation/environment.yml](segmentation/environment.yml)).
 - **segmentation's SAM route does not scale to whole-slide QPTIFFs, and is guarded accordingly.** `SamAutomaticMaskGenerator` has no tiling and no cell-biology prior — it runs Meta's ViT encoder once on a pseudo-RGB composite of the nuclear (+ membrane) channel. `run_sam()` refuses to run above `--sam-max-side` px on the longest side (default 4096) rather than silently burning GPU time on a slow, low-quality result; pass `--sam-max-side=0` (or a larger value) to override, but prefer `cellpose`, `mesmer`, or `stardist` for full QPTIFFs/OME-TIFFs and reserve `sam` for cropped ROIs.
 - **Site-specific paths.** [configFile-batch.txt:3-9](masquerade/configFile-batch.txt) contains hard-coded `/gpfs/data/abl/tric/…` paths that must be edited before use elsewhere. The RunPhenomenalist CLI no longer needs editing for this — it discovers sibling files from its own script directory and loads `library(phenomenalist)` from the normal R library path.
@@ -2018,6 +2018,7 @@ SLURM's own `*_%j.err` / `*_%j.out` files land in the directory you ran `sbatch`
 |---|---|---|
 | Array task N silently runs on the wrong sample | `batch-inputs/*.txt` files have mismatched line counts | `wc -l batch-inputs/*.txt` — every file should report the same number |
 | segmentation: `--method=sam requires 'torch' and 'segment-anything'` (or similar for cellpose/cpsam_v2/cpdino/stardist/mesmer) | The route-specific backend isn't installed in the active env | Install just that backend (see the pip hint in the error), or `conda env create -f segmentation/environment.yml` for all four |
+| segmentation: `could not load the torch-mesmer weights` / 401 / 403 from Hugging Face | `vanvalenlab/torch-mesmer` is a gated repo | Log in to Hugging Face, accept the license on the repo page, then export `HF_TOKEN` (read-only token) in the job's environment or run `hf auth login` once; keep the token in a `chmod 600` file outside the repo |
 | segmentation: `--sam-checkpoint is required when --method=sam` | No checkpoint configured | Download a ViT checkpoint from the [Segment Anything repo](https://github.com/facebookresearch/segment-anything#model-checkpoints) and set `sam_checkpoint=` in the config (or pass `--sam-checkpoint=PATH`) |
 | segmentation: `image is ... > --sam-max-side=4096` | SAM's whole-slide safety guard tripped — the image is larger than SAM can reasonably handle without tiling | Crop to a region of interest, switch to `cellpose`/`mesmer`/`stardist`, or override with `--sam-max-side=0` (no limit) / a larger value if you really want SAM on the full image |
 | segmentation: `could not resolve a nuclear channel from [...]` | Auto-detection found no `DAPI`/`Hoechst`-like channel name (common on plain TIFFs with no embedded metadata) | Pass `--nuclear-channel` explicitly as a name or 0-based index — remember `0` is a valid index here, not a sentinel |
